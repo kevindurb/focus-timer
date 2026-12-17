@@ -12,6 +12,7 @@ import (
 	"math"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -28,7 +29,18 @@ const (
 	defaultAPIBase   = "https://api.todoist.com"
 	defaultOAuthBase = "https://todoist.com"
 	scope            = "data:read_write"
+
+	// listPageLimit is the provider's maximum page size. listMaxPages bounds
+	// how far a paginated read follows next_cursor: 20 pages of 200 objects.
+	listPageLimit = 200
+	listMaxPages  = 20
 )
+
+// paginated is Todoist API v1's cursor-paginated list envelope.
+type paginated[T any] struct {
+	Results    []T     `json:"results"`
+	NextCursor *string `json:"next_cursor"`
+}
 
 // Config is the Todoist client configuration.
 type Config struct {
@@ -47,6 +59,12 @@ type Task struct {
 	Description string        `json:"description"`
 	ProjectID   string        `json:"project_id"`
 	Duration    *TaskDuration `json:"duration"`
+}
+
+// commentView is the subset of a Todoist comment needed for duplicate
+// detection.
+type commentView struct {
+	Content string `json:"content"`
 }
 
 // TaskDuration is Todoist's planned duration.
@@ -193,11 +211,15 @@ func (s *Service) Tasks(ctx context.Context, userID int64, query string) ([]Task
 	if q := strings.TrimSpace(query); q != "" {
 		filter = "search: " + q
 	}
-	endpoint := strings.TrimRight(s.cfg.APIBaseURL, "/") +
-		"/api/v1/tasks?filter=" + url.QueryEscape(filter)
-
-	var tasks []Task
-	if err := s.doJSON(ctx, userID, http.MethodGet, endpoint, nil, &tasks); err != nil {
+	token, err := s.accountToken(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+	// API v1 evaluates filters only through the dedicated filter endpoint; the
+	// plain tasks endpoint has no filter or search parameter.
+	tasks, err := listAll[Task](s, ctx, userID, token, "/api/v1/tasks/filter",
+		url.Values{"query": {filter}}, "tasks")
+	if err != nil {
 		return nil, err
 	}
 	if tasks == nil {
@@ -297,20 +319,21 @@ func (s *Service) retryLater(ctx context.Context, sess store.Session, cause erro
 }
 
 func (s *Service) hasMarkerComment(ctx context.Context, userID int64, token, taskID, marker string) (bool, error) {
-	endpoint := strings.TrimRight(s.cfg.APIBaseURL, "/") +
-		"/api/v1/comments?task_id=" + url.QueryEscape(taskID)
-	var comments []struct {
-		Content string `json:"content"`
-	}
-	if err := s.doJSONWithToken(ctx, userID, token, http.MethodGet, endpoint, nil, &comments); err != nil {
+	found := false
+	err := walkPages[commentView](s, ctx, userID, token, "/api/v1/comments",
+		url.Values{"task_id": {taskID}}, "comments", func(comments []commentView) bool {
+			for _, c := range comments {
+				if strings.Contains(c.Content, marker) {
+					found = true
+					return false
+				}
+			}
+			return true
+		})
+	if err != nil {
 		return false, err
 	}
-	for _, c := range comments {
-		if strings.Contains(c.Content, marker) {
-			return true, nil
-		}
-	}
-	return false, nil
+	return found, nil
 }
 
 func (s *Service) postComment(ctx context.Context, userID int64, token, taskID, content string) error {
@@ -322,16 +345,63 @@ func (s *Service) postComment(ctx context.Context, userID int64, token, taskID, 
 	return s.doJSONWithToken(ctx, userID, token, http.MethodPost, endpoint, body, &created)
 }
 
-// doJSON performs an authenticated request using the account's stored token.
-func (s *Service) doJSON(ctx context.Context, userID int64, method, endpoint string, body, out any) error {
+// accountToken returns the account's stored Todoist token, mapping a missing
+// token to ErrDisconnected.
+func (s *Service) accountToken(ctx context.Context, userID int64) (string, error) {
 	token, err := s.st.TodoistToken(ctx, userID)
 	if errors.Is(err, store.ErrNotFound) {
-		return ErrDisconnected
+		return "", ErrDisconnected
 	}
 	if err != nil {
-		return err
+		return "", err
 	}
-	return s.doJSONWithToken(ctx, userID, token, method, endpoint, body, out)
+	return token, nil
+}
+
+// walkPages reads a cursor-paginated v1 list page by page. It calls visit for
+// each page and stops when the cursor is exhausted, visit returns false, or
+// the page cap is reached. Hitting the cap logs a warning and returns what was
+// collected rather than failing the request.
+func walkPages[T any](s *Service, ctx context.Context, userID int64, token, path string, values url.Values, resource string, visit func([]T) bool) error {
+	base := strings.TrimRight(s.cfg.APIBaseURL, "/") + path
+	cursor := ""
+	for page := 0; page < listMaxPages; page++ {
+		q := make(url.Values, len(values)+2)
+		for key, vals := range values {
+			q[key] = append([]string(nil), vals...)
+		}
+		q.Set("limit", strconv.Itoa(listPageLimit))
+		if cursor != "" {
+			q.Set("cursor", cursor)
+		}
+		var envelope paginated[T]
+		if err := s.doJSONWithToken(ctx, userID, token, http.MethodGet, base+"?"+q.Encode(), nil, &envelope); err != nil {
+			return err
+		}
+		if visit != nil && !visit(envelope.Results) {
+			return nil
+		}
+		if envelope.NextCursor == nil || *envelope.NextCursor == "" {
+			return nil
+		}
+		cursor = *envelope.NextCursor
+	}
+	s.logger.Warn("todoist list truncated at page cap",
+		"resource", resource, "pages", listMaxPages, "limit", listPageLimit)
+	return nil
+}
+
+// listAll collects every page of a cursor-paginated v1 list.
+func listAll[T any](s *Service, ctx context.Context, userID int64, token, path string, values url.Values, resource string) ([]T, error) {
+	var out []T
+	err := walkPages[T](s, ctx, userID, token, path, values, resource, func(page []T) bool {
+		out = append(out, page...)
+		return true
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 func (s *Service) doJSONWithToken(ctx context.Context, userID int64, token, method, endpoint string, body, out any) error {

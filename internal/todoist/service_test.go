@@ -1,9 +1,11 @@
 package todoist
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -18,19 +20,24 @@ import (
 )
 
 type fakeTodoist struct {
-	mu            sync.Mutex
-	server        *httptest.Server
-	token         string
-	tasks         []Task
-	lastFilter    string
-	commentPosts  []map[string]string
-	existing      []string
-	tasksStatus   int
-	commentStatus int
-	postStatus    int
-	exchangeCode  string
-	tasksCalls    int
-	commentGets   int
+	mu               sync.Mutex
+	server           *httptest.Server
+	token            string
+	tasks            []Task
+	taskPages        [][]Task
+	commentPages     [][]string
+	lastQuery        string
+	lastPath         string
+	lastLimit        string
+	commentPosts     []map[string]string
+	existing         []string
+	tasksStatus      int
+	taskCursorStatus int
+	commentStatus    int
+	postStatus       int
+	exchangeCode     string
+	tasksCalls       int
+	commentGets      int
 }
 
 func newFakeTodoist(t *testing.T) *fakeTodoist {
@@ -49,11 +56,18 @@ func newFakeTodoist(t *testing.T) *fakeTodoist {
 		}
 		json.NewEncoder(w).Encode(map[string]string{"access_token": f.token, "token_type": "Bearer"})
 	})
-	mux.HandleFunc("/api/v1/tasks", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/api/v1/tasks/filter", func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		defer f.mu.Unlock()
 		f.tasksCalls++
-		f.lastFilter = r.URL.Query().Get("filter")
+		f.lastPath = r.URL.Path
+		f.lastQuery = r.URL.Query().Get("query")
+		f.lastLimit = r.URL.Query().Get("limit")
+		cursor := r.URL.Query().Get("cursor")
+		if cursor != "" && f.taskCursorStatus != 0 {
+			http.Error(w, "rejected", f.taskCursorStatus)
+			return
+		}
 		if f.tasksStatus != 200 {
 			http.Error(w, "rejected", f.tasksStatus)
 			return
@@ -62,7 +76,23 @@ func newFakeTodoist(t *testing.T) *fakeTodoist {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
-		json.NewEncoder(w).Encode(f.tasks)
+		pages := f.taskPages
+		if pages == nil {
+			pages = [][]Task{f.tasks}
+		}
+		idx, err := pageIndex(cursor)
+		if err != nil || idx >= len(pages) {
+			http.Error(w, "bad cursor", http.StatusBadRequest)
+			return
+		}
+		results := pages[idx]
+		if results == nil {
+			results = []Task{}
+		}
+		json.NewEncoder(w).Encode(map[string]any{
+			"results":     results,
+			"next_cursor": nextCursor(idx, len(pages)),
+		})
 	})
 	mux.HandleFunc("/api/v1/comments", func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
@@ -78,11 +108,23 @@ func newFakeTodoist(t *testing.T) *fakeTodoist {
 				http.Error(w, "rejected", f.commentStatus)
 				return
 			}
-			out := make([]map[string]string, 0, len(f.existing))
-			for i, content := range f.existing {
+			pages := f.commentPages
+			if pages == nil {
+				pages = [][]string{f.existing}
+			}
+			idx, err := pageIndex(r.URL.Query().Get("cursor"))
+			if err != nil || idx >= len(pages) {
+				http.Error(w, "bad cursor", http.StatusBadRequest)
+				return
+			}
+			out := make([]map[string]string, 0, len(pages[idx]))
+			for i, content := range pages[idx] {
 				out = append(out, map[string]string{"id": string(rune('a' + i)), "content": content})
 			}
-			json.NewEncoder(w).Encode(out)
+			json.NewEncoder(w).Encode(map[string]any{
+				"results":     out,
+				"next_cursor": nextCursor(idx, len(pages)),
+			})
 		case http.MethodPost:
 			if f.postStatus < 200 || f.postStatus >= 300 {
 				http.Error(w, "failed", f.postStatus)
@@ -203,8 +245,14 @@ func TestTasksFilterSearchAndDurations(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Tasks: %v", err)
 	}
-	if f.lastFilter != "today | overdue" {
-		t.Errorf("default filter = %q", f.lastFilter)
+	if f.lastPath != "/api/v1/tasks/filter" {
+		t.Errorf("request path = %q", f.lastPath)
+	}
+	if f.lastQuery != "today | overdue" {
+		t.Errorf("default filter = %q", f.lastQuery)
+	}
+	if f.lastLimit != strconv.Itoa(listPageLimit) {
+		t.Errorf("limit = %q", f.lastLimit)
 	}
 	if len(tasks) != 3 {
 		t.Fatalf("tasks = %+v", tasks)
@@ -222,8 +270,109 @@ func TestTasksFilterSearchAndDurations(t *testing.T) {
 	if _, err := svc.Tasks(ctx, user.ID, "report"); err != nil {
 		t.Fatalf("search: %v", err)
 	}
-	if f.lastFilter != "search: report" {
-		t.Errorf("search filter = %q", f.lastFilter)
+	if f.lastQuery != "search: report" {
+		t.Errorf("search filter = %q", f.lastQuery)
+	}
+}
+
+func TestTasksWalksEveryPage(t *testing.T) {
+	f := newFakeTodoist(t)
+	clock := &fakeClock{t: time.Unix(1_700_000_000, 0)}
+	svc, st, user := newTestService(t, f, clock)
+	ctx := context.Background()
+	if err := st.SaveTodoistToken(ctx, user.ID, f.token, "data:read_write", clock.Now().Unix()); err != nil {
+		t.Fatal(err)
+	}
+	f.taskPages = [][]Task{
+		{{ID: "1", Content: "one"}},
+		{{ID: "2", Content: "two"}},
+		{{ID: "3", Content: "three"}},
+	}
+
+	tasks, err := svc.Tasks(ctx, user.ID, "")
+	if err != nil {
+		t.Fatalf("Tasks: %v", err)
+	}
+	if len(tasks) != 3 || tasks[0].ID != "1" || tasks[1].ID != "2" || tasks[2].ID != "3" {
+		t.Fatalf("tasks = %+v", tasks)
+	}
+	if f.tasksCalls != 3 {
+		t.Errorf("page requests = %d, want 3", f.tasksCalls)
+	}
+}
+
+func TestTasksStopsAtPageCap(t *testing.T) {
+	f := newFakeTodoist(t)
+	clock := &fakeClock{t: time.Unix(1_700_000_000, 0)}
+	svc, st, user := newTestService(t, f, clock)
+	ctx := context.Background()
+	if err := st.SaveTodoistToken(ctx, user.ID, f.token, "data:read_write", clock.Now().Unix()); err != nil {
+		t.Fatal(err)
+	}
+	var logs bytes.Buffer
+	svc.logger = slog.New(slog.NewTextHandler(&logs, nil))
+	f.taskPages = make([][]Task, listMaxPages+2)
+	for i := range f.taskPages {
+		f.taskPages[i] = []Task{{ID: itoa(int64(i)), Content: "task"}}
+	}
+
+	tasks, err := svc.Tasks(ctx, user.ID, "")
+	if err != nil {
+		t.Fatalf("Tasks: %v", err)
+	}
+	if len(tasks) != listMaxPages {
+		t.Errorf("tasks = %d, want %d", len(tasks), listMaxPages)
+	}
+	if f.tasksCalls != listMaxPages {
+		t.Errorf("page requests = %d, want %d", f.tasksCalls, listMaxPages)
+	}
+	if !strings.Contains(logs.String(), "truncated at page cap") {
+		t.Errorf("no truncation warning: %s", logs.String())
+	}
+}
+
+func TestTasksAuthFailureOnLaterPageDisconnects(t *testing.T) {
+	f := newFakeTodoist(t)
+	clock := &fakeClock{t: time.Unix(1_700_000_000, 0)}
+	svc, st, user := newTestService(t, f, clock)
+	ctx := context.Background()
+	if err := st.SaveTodoistToken(ctx, user.ID, f.token, "data:read_write", clock.Now().Unix()); err != nil {
+		t.Fatal(err)
+	}
+	f.taskPages = [][]Task{{{ID: "1"}}, {{ID: "2"}}}
+	f.taskCursorStatus = http.StatusUnauthorized
+
+	tasks, err := svc.Tasks(ctx, user.ID, "")
+	if !errors.Is(err, ErrDisconnected) {
+		t.Fatalf("error = %v, want ErrDisconnected", err)
+	}
+	if tasks != nil {
+		t.Errorf("partial results returned: %+v", tasks)
+	}
+	if f.tasksCalls != 2 {
+		t.Errorf("page requests = %d, want 2", f.tasksCalls)
+	}
+	conn, err := st.TodoistConnection(ctx, user.ID)
+	if err != nil || conn.Connected {
+		t.Fatalf("connection = %+v, err %v", conn, err)
+	}
+}
+
+func TestTasksEmptyResultIsNotAnError(t *testing.T) {
+	f := newFakeTodoist(t)
+	clock := &fakeClock{t: time.Unix(1_700_000_000, 0)}
+	svc, st, user := newTestService(t, f, clock)
+	ctx := context.Background()
+	if err := st.SaveTodoistToken(ctx, user.ID, f.token, "data:read_write", clock.Now().Unix()); err != nil {
+		t.Fatal(err)
+	}
+
+	tasks, err := svc.Tasks(ctx, user.ID, "")
+	if err != nil {
+		t.Fatalf("Tasks: %v", err)
+	}
+	if tasks == nil || len(tasks) != 0 {
+		t.Fatalf("tasks = %#v, want empty non-nil slice", tasks)
 	}
 }
 
@@ -386,6 +535,73 @@ func TestWritebackSuppressesDuplicateAfterAmbiguousFailure(t *testing.T) {
 	}
 }
 
+func TestWritebackDuplicateCheckSpansCommentPages(t *testing.T) {
+	f := newFakeTodoist(t)
+	clock := &fakeClock{t: time.Unix(1_700_000_000, 0)}
+	svc, st, user := newTestService(t, f, clock)
+	ctx := context.Background()
+	if err := st.SaveTodoistToken(ctx, user.ID, f.token, "data:read_write", clock.Now().Unix()); err != nil {
+		t.Fatal(err)
+	}
+	sess := completedSession(t, st, user.ID, "task-6", 1000, 300, 60)
+	marker := "[focus-timer #" + itoa(sess.ID) + "]"
+
+	// First attempt is ambiguous, so the write-back will inspect comments.
+	f.postStatus = http.StatusGatewayTimeout
+	if _, err := svc.ProcessPending(ctx); err == nil {
+		t.Fatal("expected transient error")
+	}
+	f.commentPages = [][]string{{"unrelated comment"}, {"Focused 1m of 5m planned. " + marker}}
+	f.postStatus = http.StatusCreated
+	clock.Advance(11 * time.Second)
+
+	processed, err := svc.ProcessPending(ctx)
+	if !processed || err != nil {
+		t.Fatalf("retry = %v, %v", processed, err)
+	}
+	if f.commentGets != 2 {
+		t.Errorf("comment page requests = %d, want 2", f.commentGets)
+	}
+	if len(f.commentPosts) != 0 {
+		t.Errorf("duplicate comment posted: %+v", f.commentPosts)
+	}
+	saved, _ := st.SessionByID(ctx, user.ID, sess.ID)
+	if saved.WritebackState != "done" {
+		t.Errorf("state = %q, want done", saved.WritebackState)
+	}
+}
+
+func TestWritebackDuplicateCheckStopsOnFirstMatchingPage(t *testing.T) {
+	f := newFakeTodoist(t)
+	clock := &fakeClock{t: time.Unix(1_700_000_000, 0)}
+	svc, st, user := newTestService(t, f, clock)
+	ctx := context.Background()
+	if err := st.SaveTodoistToken(ctx, user.ID, f.token, "data:read_write", clock.Now().Unix()); err != nil {
+		t.Fatal(err)
+	}
+	sess := completedSession(t, st, user.ID, "task-7", 1000, 300, 60)
+	marker := "[focus-timer #" + itoa(sess.ID) + "]"
+
+	f.postStatus = http.StatusGatewayTimeout
+	if _, err := svc.ProcessPending(ctx); err == nil {
+		t.Fatal("expected transient error")
+	}
+	f.commentPages = [][]string{{"Focused 1m of 5m planned. " + marker}, {"unrelated comment"}}
+	f.postStatus = http.StatusCreated
+	clock.Advance(11 * time.Second)
+
+	processed, err := svc.ProcessPending(ctx)
+	if !processed || err != nil {
+		t.Fatalf("retry = %v, %v", processed, err)
+	}
+	if f.commentGets != 1 {
+		t.Errorf("comment page requests = %d, want 1", f.commentGets)
+	}
+	if len(f.commentPosts) != 0 {
+		t.Errorf("duplicate comment posted: %+v", f.commentPosts)
+	}
+}
+
 func TestWritebackSkipsAbandonedAndFreeSessions(t *testing.T) {
 	f := newFakeTodoist(t)
 	clock := &fakeClock{t: time.Unix(1_700_000_000, 0)}
@@ -485,3 +701,20 @@ func TestWritebackBackoffIsCapped(t *testing.T) {
 }
 
 func itoa(n int64) string { return strconv.FormatInt(n, 10) }
+
+// pageIndex maps the fake's cursor (a page index) to a page slice index.
+func pageIndex(cursor string) (int, error) {
+	if cursor == "" {
+		return 0, nil
+	}
+	return strconv.Atoi(cursor)
+}
+
+// nextCursor returns the cursor for the following page, or nil when this is
+// the last page.
+func nextCursor(idx, pages int) any {
+	if idx+1 < pages {
+		return strconv.Itoa(idx + 1)
+	}
+	return nil
+}

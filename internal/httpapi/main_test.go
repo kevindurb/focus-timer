@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -43,12 +44,15 @@ type fakeTodoistAPI struct {
 	server       *httptest.Server
 	token        string
 	tasks        []todoist.Task
-	lastFilter   string
+	taskPages    [][]todoist.Task
+	lastQuery    string
+	lastPath     string
 	tasksCalls   int
 	commentPosts []map[string]string
 	tasksStatus  int
 	postStatus   int
 	commentList  []string
+	commentPages [][]string
 }
 
 func newFakeTodoistAPI(t *testing.T) *fakeTodoistAPI {
@@ -64,27 +68,56 @@ func newFakeTodoistAPI(t *testing.T) *fakeTodoistAPI {
 		}
 		json.NewEncoder(w).Encode(map[string]string{"access_token": f.token, "token_type": "Bearer"})
 	})
-	mux.HandleFunc("/api/v1/tasks", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/api/v1/tasks/filter", func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		defer f.mu.Unlock()
 		f.tasksCalls++
-		f.lastFilter = r.URL.Query().Get("filter")
+		f.lastPath = r.URL.Path
+		f.lastQuery = r.URL.Query().Get("query")
 		if f.tasksStatus != 200 {
 			http.Error(w, "rejected", f.tasksStatus)
 			return
 		}
-		json.NewEncoder(w).Encode(f.tasks)
+		pages := f.taskPages
+		if pages == nil {
+			pages = [][]todoist.Task{f.tasks}
+		}
+		idx, err := pageIndex(r.URL.Query().Get("cursor"))
+		if err != nil || idx >= len(pages) {
+			http.Error(w, "bad cursor", http.StatusBadRequest)
+			return
+		}
+		results := pages[idx]
+		if results == nil {
+			results = []todoist.Task{}
+		}
+		json.NewEncoder(w).Encode(map[string]any{
+			"results":     results,
+			"next_cursor": nextCursor(idx, len(pages)),
+		})
 	})
 	mux.HandleFunc("/api/v1/comments", func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		defer f.mu.Unlock()
 		switch r.Method {
 		case http.MethodGet:
-			out := make([]map[string]string, 0, len(f.commentList))
-			for i, content := range f.commentList {
+			pages := f.commentPages
+			if pages == nil {
+				pages = [][]string{f.commentList}
+			}
+			idx, err := pageIndex(r.URL.Query().Get("cursor"))
+			if err != nil || idx >= len(pages) {
+				http.Error(w, "bad cursor", http.StatusBadRequest)
+				return
+			}
+			out := make([]map[string]string, 0, len(pages[idx]))
+			for i, content := range pages[idx] {
 				out = append(out, map[string]string{"id": string(rune('a' + i)), "content": content})
 			}
-			json.NewEncoder(w).Encode(out)
+			json.NewEncoder(w).Encode(map[string]any{
+				"results":     out,
+				"next_cursor": nextCursor(idx, len(pages)),
+			})
 		case http.MethodPost:
 			if f.postStatus < 200 || f.postStatus >= 300 {
 				http.Error(w, "failed", f.postStatus)
@@ -106,6 +139,23 @@ func (f *fakeTodoistAPI) PostCount() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return len(f.commentPosts)
+}
+
+// pageIndex maps the fake's cursor (a page index) to a page slice index.
+func pageIndex(cursor string) (int, error) {
+	if cursor == "" {
+		return 0, nil
+	}
+	return strconv.Atoi(cursor)
+}
+
+// nextCursor returns the cursor for the following page, or nil when this is
+// the last page.
+func nextCursor(idx, pages int) any {
+	if idx+1 < pages {
+		return strconv.Itoa(idx + 1)
+	}
+	return nil
 }
 
 type fakePushEndpoint struct {

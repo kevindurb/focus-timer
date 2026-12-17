@@ -219,13 +219,16 @@ func TestTodoistConnectCallbackTasksAndDisconnect(t *testing.T) {
 	if !after.Connected || len(after.Tasks) != 1 || after.Tasks[0].DurationS != 1500 {
 		t.Fatalf("tasks = %+v", after)
 	}
-	if e.todoAPI.lastFilter != "today | overdue" {
-		t.Errorf("filter = %q", e.todoAPI.lastFilter)
+	if e.todoAPI.lastPath != "/api/v1/tasks/filter" {
+		t.Errorf("request path = %q", e.todoAPI.lastPath)
+	}
+	if e.todoAPI.lastQuery != "today | overdue" {
+		t.Errorf("filter = %q", e.todoAPI.lastQuery)
 	}
 	resp = e.do(http.MethodGet, "/api/tasks?q=report", &e.user, nil)
 	resp.Body.Close()
-	if e.todoAPI.lastFilter != "search: report" {
-		t.Errorf("search filter = %q", e.todoAPI.lastFilter)
+	if e.todoAPI.lastQuery != "search: report" {
+		t.Errorf("search filter = %q", e.todoAPI.lastQuery)
 	}
 
 	// Connection status is reflected in state, without any credential.
@@ -279,6 +282,40 @@ func TestTodoistConnectCallbackTasksAndDisconnect(t *testing.T) {
 	readJSON(t, resp, &disconnected)
 	if disconnected.Connected {
 		t.Fatal("explicit disconnect left the account connected")
+	}
+}
+
+func TestTasksEndpointReturnsEveryProviderPage(t *testing.T) {
+	e := newTestEnv(t)
+	ctx := context.Background()
+	if err := e.st.SaveTodoistToken(ctx, e.user.ID, e.todoAPI.token, "data:read_write", e.clock.Now().Unix()); err != nil {
+		t.Fatal(err)
+	}
+	e.todoAPI.taskPages = [][]todoist.Task{
+		{{ID: "1", Content: "first"}},
+		{{ID: "2", Content: "second", Duration: &todoist.TaskDuration{Amount: 10, Unit: "minute"}}},
+	}
+
+	resp := e.do(http.MethodGet, "/api/tasks", &e.user, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d", resp.StatusCode)
+	}
+	var out struct {
+		Connected bool `json:"connected"`
+		Tasks     []struct {
+			ID        string `json:"id"`
+			DurationS int64  `json:"duration_s"`
+		} `json:"tasks"`
+	}
+	readJSON(t, resp, &out)
+	if !out.Connected || len(out.Tasks) != 2 {
+		t.Fatalf("tasks = %+v", out)
+	}
+	if out.Tasks[0].ID != "1" || out.Tasks[1].ID != "2" || out.Tasks[1].DurationS != 600 {
+		t.Errorf("tasks = %+v", out.Tasks)
+	}
+	if e.todoAPI.lastPath != "/api/v1/tasks/filter" {
+		t.Errorf("request path = %q", e.todoAPI.lastPath)
 	}
 }
 
