@@ -115,7 +115,9 @@ func TestEndToEnd(t *testing.T) {
 	// Bind the app listener first so the redirect URL is exact.
 	appServer := httptest.NewUnstartedServer(nil)
 	port := appServer.Listener.Addr().(*net.TCPAddr).Port
-	appURL := "http://localhost:" + strconv.Itoa(port)
+	// TLS keeps the Secure session cookie usable on every Go release (older
+	// cookiejar versions do not treat http://localhost as a secure origin).
+	appURL := "https://127.0.0.1:" + strconv.Itoa(port)
 
 	authSvc, err := auth.New(ctx, auth.Config{
 		Issuer: provider.URL, ClientID: clientID, ClientSecret: "e2e-secret",
@@ -167,14 +169,16 @@ func TestEndToEnd(t *testing.T) {
 		Push: pushSvc, Logger: discardLogger(), Version: "e2e",
 	})
 	appServer.Config.Handler = api.Handler()
-	appServer.Start()
+	appServer.StartTLS()
 	defer appServer.Close()
 
 	jar, err := cookiejar.New(nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	client := &http.Client{Jar: jar, Timeout: 10 * time.Second}
+	client := appServer.Client()
+	client.Jar = jar
+	client.Timeout = 10 * time.Second
 
 	// Login: the fake provider completes the authorization redirect, the real
 	// callback exchanges the code, and the session cookie is stored.
