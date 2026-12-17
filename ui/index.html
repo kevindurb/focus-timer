@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#12121a">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="Focus">
+  <title>Focus Timer</title>
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" href="/icons/icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="/icons/icon-192.png">
+  <link rel="stylesheet" href="/static/styles.css?v={{VERSION}}">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand"><span class="brand-mark" aria-hidden="true"></span> Focus Timer</div>
+    <div class="topbar-actions">
+      <span id="user-email" class="muted" hidden></span>
+      <button id="install-btn" class="ghost" hidden>Install app</button>
+      <button id="push-btn" class="ghost" hidden>Enable alerts</button>
+      <button id="logout-btn" class="ghost">Sign out</button>
+    </div>
+  </header>
+
+  <main id="app">
+    <section id="idle-view" class="card" hidden>
+      <p class="eyebrow">Start a focus session</p>
+      <h1>What are you focusing on?</h1>
+
+      <div id="disconnected-banner" class="banner" hidden>
+        Todoist is not connected. <a href="/todoist/connect">Connect Todoist</a> to pick real tasks, or use a plain title below.
+      </div>
+
+      <div class="picker">
+        <div class="search-row">
+          <input id="task-search" type="search" placeholder="Search Todoist tasks…" autocomplete="off">
+          <button id="task-search-btn" class="ghost" type="button">Search</button>
+        </div>
+        <ul id="task-list" class="task-list" aria-label="Todoist tasks"></ul>
+        <p id="task-empty" class="muted small" hidden>No matching tasks.</p>
+      </div>
+
+      <label class="field">
+        <span>Or a title</span>
+        <input id="manual-title" type="text" maxlength="200" placeholder="Deep work, reading, writing…">
+      </label>
+
+      <div class="row">
+        <label class="field compact">
+          <span>Minutes</span>
+          <input id="duration" type="number" inputmode="numeric" min="1" max="480" step="1" value="25">
+        </label>
+        <label class="field grow">
+          <span>Note (optional)</span>
+          <input id="note" type="text" maxlength="500" placeholder="Recorded with the Todoist comment">
+        </label>
+      </div>
+
+      <button id="start-btn" class="primary" type="button">Start focus</button>
+      <p id="start-error" class="error" role="alert" hidden></p>
+    </section>
+
+    <section id="active-view" class="card active-card" hidden>
+      <p class="eyebrow">Focusing on</p>
+      <h1 id="active-title">Focus session</h1>
+      <p id="active-note" class="muted"></p>
+      <div id="clock" class="clock" role="timer" aria-live="off">25:00</div>
+      <p id="active-meta" class="muted small"></p>
+      <div class="row actions">
+        <button id="extend-btn" class="ghost" type="button">+5 minutes</button>
+        <button id="abandon-btn" class="danger" type="button">Abandon</button>
+      </div>
+      <p id="action-error" class="error" role="alert" hidden></p>
+    </section>
+
+    <section id="ended-view" class="card ended-card" hidden>
+      <p class="eyebrow" id="ended-eyebrow">Session complete</p>
+      <h1 id="ended-title">Nice work.</h1>
+      <p id="ended-summary" class="muted"></p>
+      <button id="dismiss-ended" class="primary" type="button">Start another</button>
+    </section>
+
+    <section id="install-guidance" class="card subtle" hidden>
+      <h2>Install for alerts</h2>
+      <p id="install-text" class="muted"></p>
+    </section>
+
+    <section id="history-section" class="card">
+      <div class="section-head">
+        <h2>History</h2>
+        <span id="history-total" class="pill"></span>
+      </div>
+      <div id="daily-totals" class="chips"></div>
+      <ul id="history-list" class="history-list"></ul>
+      <p id="history-empty" class="muted small" hidden>No sessions yet. Your first focus block will appear here.</p>
+    </section>
+  </main>
+
+  <dialog id="replace-dialog">
+    <form method="dialog">
+      <h2>A session is already running</h2>
+      <p class="muted">Starting a new session will abandon the current one. Continue?</p>
+      <div class="row actions">
+        <button value="cancel" class="ghost">Keep current</button>
+        <button value="replace" class="danger">Abandon and start</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script type="module" src="/static/app.js?v={{VERSION}}"></script>
+</body>
+</html>

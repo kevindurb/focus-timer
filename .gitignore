@@ -1,0 +1,6 @@
+/focusd
+/focus-timer
+/data/
+*.db
+*.db-wal
+*.db-shm
